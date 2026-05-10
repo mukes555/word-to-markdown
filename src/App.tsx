@@ -1,73 +1,117 @@
-import { useState } from 'react';
+import { useState, useCallback, useRef, useMemo } from 'react';
 import { Logo } from './components/Logo';
 import { DropZone } from './components/DropZone';
+import { FileList } from './components/FileList';
 import { ImageOptions } from './components/ImageOptions';
 import { ConvertButton } from './components/ConvertButton';
-import { ProgressIndicator } from './components/ProgressIndicator';
 import { DownloadSection } from './components/DownloadSection';
-import { convertWordToMarkdown } from './utils/converter';
-import { convertPdfToMarkdown } from './utils/pdfConverter';
-import { generateZipBundle, saveOrDownloadZipFile } from './utils/zipGenerator';
-import { ImageHandlingMode, ConversionStatus, ConversionResult } from './types';
+import { BundleModeToggle } from './components/BundleModeToggle';
+import { processQueue } from './utils/queue';
+import { generateBulkZipBundle, saveOrDownloadZipFile } from './utils/zipGenerator';
+import { BundleMode, ImageHandlingMode, QueueItem } from './types';
+
+function filesToQueueItems(files: File[]): QueueItem[] {
+  return files.map(file => ({
+    id: crypto.randomUUID(),
+    file,
+    status: 'pending',
+    result: null,
+    error: null,
+  }));
+}
+
+type Phase = 'picking' | 'converting' | 'done';
 
 function App() {
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [queue, setQueue] = useState<QueueItem[]>([]);
   const [imageMode, setImageMode] = useState<ImageHandlingMode>('separate');
-  const [status, setStatus] = useState<ConversionStatus>({ status: 'idle' });
-  const [result, setResult] = useState<ConversionResult | null>(null);
+  const [bundleMode, setBundleMode] = useState<BundleMode>('flat');
+  const [phase, setPhase] = useState<Phase>('picking');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const handleFileSelect = (file: File) => {
-    setSelectedFile(file);
-    setStatus({ status: 'idle' });
-    setResult(null);
-  };
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
 
-  const handleConvert = async () => {
-    if (!selectedFile) return;
-
-    setStatus({ status: 'converting' });
-
-    try {
-      const isPdf = selectedFile.name.toLowerCase().endsWith('.pdf');
-      const conversionResult = isPdf
-        ? await convertPdfToMarkdown(selectedFile, { imageMode })
-        : await convertWordToMarkdown(selectedFile, { imageMode });
-      setResult(conversionResult);
-      setStatus({
-        status: 'success',
-        message: `Successfully converted "${selectedFile.name}". Your download is ready!`
-      });
-    } catch (error) {
-      setStatus({
-        status: 'error',
-        message: error instanceof Error ? error.message : 'An unexpected error occurred'
-      });
+  const { doneCount, errorCount } = useMemo(() => {
+    let done = 0;
+    let errors = 0;
+    for (const item of queue) {
+      if (item.status === 'done') done++;
+      else if (item.status === 'error') errors++;
     }
-  };
+    return { doneCount: done, errorCount: errors };
+  }, [queue]);
 
-  const handleDownload = async () => {
-    if (!result) return;
+  const allMarkdown = useMemo(() => {
+    return queue
+      .filter(i => i.status === 'done' && i.result)
+      .map(i => `<!-- ${i.file.name} -->\n\n${i.result!.markdown}`)
+      .join('\n\n---\n\n');
+  }, [queue]);
+
+  const handleFilesSelect = useCallback((files: File[]) => {
+    setQueue(prev => {
+      const existingNames = new Set(prev.map(item => item.file.name));
+      const deduped = files.filter(f => !existingNames.has(f.name));
+      if (deduped.length === 0) return prev;
+      return [...prev, ...filesToQueueItems(deduped)];
+    });
+    setErrorMessage(null);
+  }, []);
+
+  const handleRemove = useCallback((id: string) => {
+    setQueue(prev => prev.filter(item => item.id !== id));
+  }, []);
+
+  const handleConvert = useCallback(async () => {
+    const currentQueue = queueRef.current;
+    if (currentQueue.length === 0) return;
+
+    setPhase('converting');
+    setErrorMessage(null);
+
+    await processQueue(
+      [...currentQueue],
+      { imageMode },
+      (id, update) => {
+        setQueue(prev =>
+          prev.map(item => (item.id === id ? { ...item, ...update } : item))
+        );
+      }
+    );
+
+    setPhase('done');
+  }, [imageMode]);
+
+  const handleDownload = useCallback(async () => {
+    const successResults = queueRef.current
+      .filter(item => item.status === 'done' && item.result)
+      .map(item => item.result!);
+
+    if (successResults.length === 0) return;
 
     try {
-      const zipBlob = await generateZipBundle(result);
-      await saveOrDownloadZipFile(zipBlob, result.filename);
+      const zipBlob = await generateBulkZipBundle(successResults, bundleMode);
+      const zipName = successResults.length === 1
+        ? successResults[0].filename
+        : 'converted-documents';
+      await saveOrDownloadZipFile(zipBlob, zipName);
     } catch {
-      setStatus({
-        status: 'error',
-        message: 'Failed to generate download. Please try again.',
-      });
+      setErrorMessage('Failed to generate download. Please try again.');
     }
-  };
+  }, [bundleMode]);
 
-  const handleReset = () => {
-    setSelectedFile(null);
+  const handleReset = useCallback(() => {
+    setQueue([]);
     setImageMode('separate');
-    setStatus({ status: 'idle' });
-    setResult(null);
-  };
+    setBundleMode('flat');
+    setPhase('picking');
+    setErrorMessage(null);
+  }, []);
 
-  const isConverting = status.status === 'converting';
-  const isSuccess = status.status === 'success';
+  const isPicking = phase === 'picking';
+  const isConverting = phase === 'converting';
+  const isDone = phase === 'done';
 
   return (
     <div className="min-h-screen flex items-center justify-center p-6">
@@ -78,72 +122,60 @@ function App() {
           <div className="mb-6">
             <h2 className="text-sm font-semibold text-gray-300 mb-2">How to use:</h2>
             <ol className="text-sm text-gray-400 space-y-1 list-decimal list-inside">
-              <li>Upload your Word (.docx) or PDF document</li>
+              <li>Drop all your Word (.docx) or PDF files at once</li>
               <li>Choose how to handle images</li>
-              <li>Click Convert to Markdown</li>
-              <li>Copy to clipboard or download as ZIP</li>
-              <li>Paste into Ollama, LM Studio, or any LLM</li>
+              <li>Click Convert — files process 3 at a time</li>
+              <li>Download all results as a single ZIP</li>
             </ol>
           </div>
 
           <div className="h-px bg-gradient-to-r from-transparent via-white/10 to-transparent mb-6" />
 
           <div className="space-y-6">
-            <DropZone
-              onFileSelect={handleFileSelect}
-              disabled={isConverting}
-            />
-
-            {selectedFile && (
-              <div className="glass p-4 border-cyan-400/50">
-                <div className="flex items-center gap-3">
-                  <svg className="w-8 h-8 text-cyan-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                  </svg>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium text-white truncate">{selectedFile.name}</p>
-                    <p className="text-xs text-gray-400">
-                      {(selectedFile.size / 1024 / 1024).toFixed(2)} MB
-                    </p>
-                  </div>
-                  {!isConverting && !isSuccess && (
-                    <button
-                      onClick={() => setSelectedFile(null)}
-                      className="text-gray-400 hover:text-white transition-colors"
-                    >
-                      <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
-                        <path fillRule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clipRule="evenodd" />
-                      </svg>
-                    </button>
-                  )}
-                </div>
-              </div>
+            {isPicking && (
+              <DropZone onFilesSelect={handleFilesSelect} disabled={false} />
             )}
 
-            {selectedFile && !isSuccess && (
+            {queue.length > 0 && (
+              <FileList items={queue} onRemove={handleRemove} removable={isPicking} />
+            )}
+
+            {isPicking && queue.length > 0 && (
               <>
                 <ImageOptions
                   selectedMode={imageMode}
                   onModeChange={setImageMode}
-                  disabled={isConverting}
+                  disabled={false}
                 />
-
                 <ConvertButton
                   onClick={handleConvert}
-                  disabled={!selectedFile || isConverting}
-                  isConverting={isConverting}
+                  disabled={queue.length === 0}
+                  isConverting={false}
                 />
               </>
             )}
 
-            <ProgressIndicator status={status} />
+            {isConverting && (
+              <ConvertButton onClick={() => {}} disabled={true} isConverting={true} />
+            )}
 
-            {isSuccess && result && (
-              <DownloadSection
+            {errorMessage && (
+              <div className="glass p-4 border-red-400/50 bg-red-400/5">
+                <p className="text-sm text-red-400">{errorMessage}</p>
+              </div>
+            )}
+
+            {isDone && (
+              <DoneSection
+                doneCount={doneCount}
+                errorCount={errorCount}
+                showBundleToggle={doneCount > 1 && imageMode === 'separate'}
+                bundleMode={bundleMode}
+                onBundleModeChange={setBundleMode}
                 onDownload={handleDownload}
                 onReset={handleReset}
-                filename={result.filename}
-                markdown={result.markdown}
+                downloadFilename={doneCount === 1 ? queue.find(i => i.status === 'done')!.result!.filename : 'converted-documents'}
+                allMarkdown={allMarkdown}
               />
             )}
           </div>
@@ -167,6 +199,62 @@ function App() {
         </div>
       </div>
     </div>
+  );
+}
+
+interface DoneSectionProps {
+  doneCount: number;
+  errorCount: number;
+  showBundleToggle: boolean;
+  bundleMode: BundleMode;
+  onBundleModeChange: (mode: BundleMode) => void;
+  onDownload: () => void;
+  onReset: () => void;
+  downloadFilename: string;
+  allMarkdown: string;
+}
+
+function DoneSection({
+  doneCount, errorCount, showBundleToggle, bundleMode,
+  onBundleModeChange, onDownload, onReset, downloadFilename, allMarkdown,
+}: DoneSectionProps) {
+  return (
+    <>
+      <div className="glass p-4 border-green-400/50 bg-green-400/5">
+        <div className="flex items-start gap-3">
+          <svg className="w-6 h-6 text-green-400 flex-shrink-0 mt-0.5" fill="currentColor" viewBox="0 0 20 20">
+            <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
+          </svg>
+          <div className="flex-1">
+            <p className="text-sm font-semibold text-green-400">Batch complete!</p>
+            <p className="text-xs text-gray-400 mt-1">
+              {doneCount} converted successfully
+              {errorCount > 0 && `, ${errorCount} failed`}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {showBundleToggle && (
+        <BundleModeToggle selected={bundleMode} onChange={onBundleModeChange} />
+      )}
+
+      {doneCount > 0 ? (
+        <DownloadSection
+          onDownload={onDownload}
+          onReset={onReset}
+          filename={downloadFilename}
+          markdown={allMarkdown}
+        />
+      ) : (
+        <button
+          onClick={onReset}
+          className="w-full py-3 px-6 rounded-xl font-medium glass glass-hover transition-all duration-300"
+        >
+          Try Again
+        </button>
+      )}
+    </>
   );
 }
 

@@ -15,8 +15,14 @@ export interface ImageFile {
   data: Blob;
 }
 
-export interface ConversionStatus {
-  status: 'idle' | 'converting' | 'success' | 'error';
-  message?: string;
-  progress?: number;
+export type BundleMode = 'flat' | 'grouped';
+
+export type QueueItemStatus = 'pending' | 'converting' | 'done' | 'error';
+
+export interface QueueItem {
+  id: string;
+  file: File;
+  status: QueueItemStatus;
+  result: ConversionResult | null;
+  error: string | null;
 }

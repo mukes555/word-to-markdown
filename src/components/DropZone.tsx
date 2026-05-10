@@ -2,16 +2,16 @@ import { useCallback } from 'react';
 import { useDropzone } from 'react-dropzone';
 
 interface DropZoneProps {
-  onFileSelect: (file: File) => void;
+  onFilesSelect: (files: File[]) => void;
   disabled?: boolean;
 }
 
-export const DropZone = ({ onFileSelect, disabled }: DropZoneProps) => {
+export const DropZone = ({ onFilesSelect, disabled }: DropZoneProps) => {
   const onDrop = useCallback((acceptedFiles: File[]) => {
     if (acceptedFiles.length > 0) {
-      onFileSelect(acceptedFiles[0]);
+      onFilesSelect(acceptedFiles);
     }
-  }, [onFileSelect]);
+  }, [onFilesSelect]);
 
   const { getRootProps, getInputProps, isDragActive, fileRejections } = useDropzone({
     onDrop,
@@ -19,7 +19,6 @@ export const DropZone = ({ onFileSelect, disabled }: DropZoneProps) => {
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
       'application/pdf': ['.pdf']
     },
-    maxFiles: 1,
     maxSize: 200 * 1024 * 1024,
     disabled
   });
@@ -53,16 +52,14 @@ export const DropZone = ({ onFileSelect, disabled }: DropZoneProps) => {
           </svg>
 
           {isDragActive ? (
-            <p className="text-lg text-cyan-400">Drop your document here</p>
+            <p className="text-lg text-cyan-400">Drop your documents here</p>
           ) : (
-            <>
-              <div>
-                <p className="text-lg mb-2">
-                  <span className="text-cyan-400 font-semibold">Click to browse</span> or drag and drop
-                </p>
-                <p className="text-sm text-gray-400">Word (.docx) or PDF files up to 200MB</p>
-              </div>
-            </>
+            <div>
+              <p className="text-lg mb-2">
+                <span className="text-cyan-400 font-semibold">Click to browse</span> or drag and drop
+              </p>
+              <p className="text-sm text-gray-400">Word (.docx) or PDF files up to 200MB each — drop hundreds at once</p>
+            </div>
           )}
         </div>
       </div>
@@ -70,11 +67,14 @@ export const DropZone = ({ onFileSelect, disabled }: DropZoneProps) => {
       {fileRejections.length > 0 && (
         <div className="mt-3 p-3 glass border-red-400/50">
           <p className="text-sm text-red-400">
-            {fileRejections[0].errors[0].code === 'file-too-large'
-              ? 'File is too large. Maximum size is 200MB.'
-              : fileRejections[0].errors[0].code === 'file-invalid-type'
-              ? 'Invalid file type. Please upload a .docx or .pdf file.'
-              : 'Error uploading file. Please try again.'}
+            {fileRejections.length === 1
+              ? (fileRejections[0].errors[0].code === 'file-too-large'
+                ? 'File is too large. Maximum size is 200MB.'
+                : fileRejections[0].errors[0].code === 'file-invalid-type'
+                ? 'Invalid file type. Please upload .docx or .pdf files.'
+                : 'Error uploading file. Please try again.')
+              : `${fileRejections.length} files were rejected (wrong type or too large).`
+            }
           </p>
         </div>
       )}

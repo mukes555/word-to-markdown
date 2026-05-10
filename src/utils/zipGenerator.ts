@@ -1,21 +1,86 @@
 import JSZip from 'jszip';
-import { ConversionResult } from '../types';
+import { BundleMode, ConversionResult, ImageFile } from '../types';
 
-export async function generateZipBundle(result: ConversionResult): Promise<Blob> {
+// JSZip handles ArrayBuffer in all environments but Blob only in browsers
+async function addImageToZip(folder: JSZip, image: ImageFile): Promise<void> {
+  const buffer = await image.data.arrayBuffer();
+  folder.file(image.name, buffer);
+}
+
+export async function generateBulkZipBundle(
+  results: ConversionResult[],
+  mode: BundleMode
+): Promise<Blob> {
   const zip = new JSZip();
 
-  zip.file(`${result.filename}.md`, result.markdown);
+  if (results.length === 1) {
+    const r = results[0];
+    zip.file(`${r.filename}.md`, r.markdown);
+    if (r.images.length > 0) {
+      const imagesFolder = zip.folder('images');
+      if (imagesFolder) {
+        for (const image of r.images) {
+          await addImageToZip(imagesFolder, image);
+        }
+      }
+    }
+    return await zip.generateAsync({ type: 'blob' });
+  }
 
-  if (result.images.length > 0) {
-    const imagesFolder = zip.folder('images');
-    if (imagesFolder) {
-      for (const image of result.images) {
-        imagesFolder.file(image.name, image.data);
+  if (mode === 'flat') {
+    return generateFlatBundle(zip, results);
+  }
+  return generateGroupedBundle(zip, results);
+}
+
+function escapeForRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function generateFlatBundle(zip: JSZip, results: ConversionResult[]): Promise<Blob> {
+  const imagesFolder = zip.folder('images');
+
+  for (const r of results) {
+    let markdown = r.markdown;
+
+    if (r.images.length > 0 && imagesFolder) {
+      for (const image of r.images) {
+        const prefixedName = `${r.filename}_${image.name}`;
+        await addImageToZip(imagesFolder, { name: prefixedName, data: image.data });
+
+        // Only rewrite paths inside markdown image syntax: ![...](./images/name)
+        const pattern = new RegExp(
+          `(!\\[[^\\]]*\\]\\()\\./images/${escapeForRegex(image.name)}(\\))`,
+          'g'
+        );
+        markdown = markdown.replace(pattern, `$1./images/${prefixedName}$2`);
+      }
+    }
+
+    zip.file(`${r.filename}.md`, markdown);
+  }
+
+  return zip.generateAsync({ type: 'blob' });
+}
+
+async function generateGroupedBundle(zip: JSZip, results: ConversionResult[]): Promise<Blob> {
+  for (const r of results) {
+    const folder = zip.folder(r.filename);
+    if (!folder) continue;
+
+    folder.file(`${r.filename}.md`, r.markdown);
+
+    if (r.images.length > 0) {
+      const imagesFolder = folder.folder('images');
+      if (imagesFolder) {
+        for (const image of r.images) {
+          await addImageToZip(imagesFolder, image);
+        }
       }
     }
   }
 
-  return await zip.generateAsync({ type: 'blob' });
+  return zip.generateAsync({ type: 'blob' });
 }
 
 function isChromiumBasedBrowser(): boolean {
@@ -27,8 +92,19 @@ function isChromiumBasedBrowser(): boolean {
   return isChromiumUa && !isFirefox && !isSafari;
 }
 
+// File System Access API — not in lib.dom.d.ts yet
+type SaveFilePicker = (opts: unknown) => Promise<FileSystemFileHandle>;
+
+function getShowSaveFilePicker(): SaveFilePicker | null {
+  const key = 'showSaveFilePicker';
+  if (typeof window === 'undefined' || !(key in window)) return null;
+  const fn = window[key as keyof typeof window];
+  return typeof fn === 'function' ? (fn as SaveFilePicker) : null;
+}
+
 async function saveZipViaPicker(blob: Blob, filename: string): Promise<void> {
-  const handle = await (window as any).showSaveFilePicker({
+  const showPicker = getShowSaveFilePicker()!;
+  const handle = await showPicker({
     suggestedName: `${filename}.zip`,
     types: [
       {
@@ -55,7 +131,7 @@ export async function saveZipFile(
   const canUsePicker =
     typeof window !== 'undefined' &&
     isChromiumBasedBrowser() &&
-    typeof (window as any).showSaveFilePicker === 'function' &&
+    getShowSaveFilePicker() !== null &&
     window.isSecureContext;
 
   if (!canUsePicker) return false;
@@ -63,9 +139,10 @@ export async function saveZipFile(
   try {
     await saveZipViaPicker(blob, filename);
     return true;
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
     // User canceled the dialog: do not fall back to automatic download
-    if (err?.name === 'AbortError') return true;
+    if (isAbort) return true;
     // Any other failure: allow fallback to automatic download
     return false;
   }
